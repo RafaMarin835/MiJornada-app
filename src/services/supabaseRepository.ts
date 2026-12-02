@@ -3,7 +3,7 @@ import type { ActiveShift, AppSettings, ITimeRepository, TimeEntry } from '../ty
 
 const DEFAULT_SETTINGS: AppSettings = {
   globalHourlyRate: 10,
-  currencySymbol: '$',
+  currencySymbol: '₡',
   theme: 'light',
   paymentMode: 'hourly',
 };

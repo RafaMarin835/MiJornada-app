@@ -63,17 +63,17 @@ export function App() {
   const [entries, setEntries] = useState<TimeEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings>({
     globalHourlyRate: 10,
-    currencySymbol: '$',
+    currencySymbol: '₡',
     theme: 'light',
     paymentMode: 'hourly'
   });
   const [activeShift, setActiveShift] = useState<ActiveShift | null>(null);
   const [elapsedMinutes, setElapsedMinutes] = useState(0);
 
-  // Filtros de periodo
+  // Filtros de periodo (Semanal por defecto)
   const todayStr = useMemo(() => formatDateISO(new Date()), []);
   const [periodFilter, setPeriodFilter] = useState<PeriodFilter>({
-    type: 'biweek',
+    type: 'week',
     referenceDate: todayStr,
     selectedDays: []
   });
@@ -83,7 +83,7 @@ export function App() {
   const [editingEntry, setEditingEntry] = useState<TimeEntry | null>(null);
   const [showRateModal, setShowRateModal] = useState(false);
   const [tempRate, setTempRate] = useState<string>('10');
-  const [tempCurrency, setTempCurrency] = useState<string>('$');
+  const [tempCurrency, setTempCurrency] = useState<string>('₡');
   const [showCloseConfirmModal, setShowCloseConfirmModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
 
@@ -118,9 +118,15 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const datePickerRef = useRef<HTMLInputElement>(null);
 
-  // Estado de Autenticación y Nube (Supabase)
-  const [cloudUser, setCloudUser] = useState<AuthUserSummary | null>(null);
-  const [authInitialized, setAuthInitialized] = useState(!isSupabaseConfigured);
+  // Estado de Autenticación y Nube (Supabase) - arranque instantáneo desde caché
+  const cachedUserInitial = useMemo(
+    () => (isSupabaseConfigured ? getCachedUserProfile() : null),
+    []
+  );
+  const [cloudUser, setCloudUser] = useState<AuthUserSummary | null>(cachedUserInitial);
+  const [authInitialized, setAuthInitialized] = useState(
+    !isSupabaseConfigured || cachedUserInitial !== null || !navigator.onLine
+  );
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [authIdentifier, setAuthIdentifier] = useState('');
@@ -181,14 +187,23 @@ export function App() {
 
   const activeRepo: ITimeRepository = offlineCloudRepo ?? localRepository;
 
-  // Restaurar sesión de Supabase (con respaldo en caché si estamos sin internet)
+  // Restaurar / validar sesión de Supabase en segundo plano sin bloquear el arranque offline
   useEffect(() => {
     if (!supabase) return;
     let mounted = true;
 
     async function restoreSession() {
+      if (!navigator.onLine) {
+        if (mounted) setAuthInitialized(true);
+        return;
+      }
+
       try {
-        const { data } = await supabase!.auth.getSession();
+        const sessionPromise = supabase!.auth.getSession();
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Session check timeout')), 3500)
+        );
+        const { data } = await Promise.race([sessionPromise, timeoutPromise]);
         if (!mounted) return;
         if (data.session?.user) {
           const profile = await fetchUserProfile(data.session.user.id);
@@ -199,13 +214,16 @@ export function App() {
           };
           setCachedUserProfile(resolved);
           if (mounted) setCloudUser(resolved);
-        } else if (!navigator.onLine) {
+        } else {
+          // Si ya no hay sesión en Supabase y estamos online, limpiar caché si no hay pendientes
           const cached = getCachedUserProfile();
-          if (cached && mounted) setCloudUser(cached);
+          if (cached) {
+            setCachedUserProfile(null);
+            if (mounted) setCloudUser(null);
+          }
         }
       } catch {
-        const cached = getCachedUserProfile();
-        if (cached && mounted) setCloudUser(cached);
+        // Si la red falló o expiró el timeout, mantenemos el usuario cacheado sin bloquear
       } finally {
         if (mounted) setAuthInitialized(true);
       }
@@ -238,14 +256,32 @@ export function App() {
   useEffect(() => {
     if (!authInitialized) return;
     if (offlineCloudRepo) {
-      setPendingSyncCount(offlineCloudRepo.getPendingCount());
-      if (navigator.onLine && offlineCloudRepo.getPendingCount() > 0) {
-        offlineCloudRepo.syncPendingQueue().then(() => loadFromRepository(offlineCloudRepo));
-        return;
+      // Pintar inmediatamente desde caché local (0 ms al recargar offline)
+      const snap = offlineCloudRepo.readCacheSnapshot();
+      setEntries(snap.entries);
+      setActiveShift(snap.activeShift);
+      setSettings(snap.settings);
+      setTempRate(String(snap.settings.globalHourlyRate));
+      setTempCurrency(snap.settings.currencySymbol || '₡');
+      setFormRate(String(snap.settings.globalHourlyRate));
+      if (snap.settings.theme === 'dark') {
+        document.documentElement.classList.add('dark');
+      } else {
+        document.documentElement.classList.remove('dark');
       }
-    } else {
-      setPendingSyncCount(0);
+
+      setPendingSyncCount(offlineCloudRepo.getPendingCount());
+      if (navigator.onLine) {
+        if (offlineCloudRepo.getPendingCount() > 0) {
+          offlineCloudRepo.syncPendingQueue().then(() => loadFromRepository(offlineCloudRepo));
+        } else {
+          loadFromRepository(offlineCloudRepo);
+        }
+      }
+      return;
     }
+
+    setPendingSyncCount(0);
     loadFromRepository(activeRepo);
   }, [activeRepo, offlineCloudRepo, authInitialized]);
 
@@ -262,6 +298,7 @@ export function App() {
 
   // Procesar flujo post-login/registro (detectar datos locales y choques con la nube)
   const handlePostAuth = async (user: AuthUserSummary) => {
+    setCachedUserProfile(user);
     const cloudRepo = new SupabaseTimeRepository(user.id);
     const [localEntries, localShift] = await Promise.all([
       localRepository.getEntries(),

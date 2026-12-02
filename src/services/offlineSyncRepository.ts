@@ -3,10 +3,12 @@ import { SupabaseTimeRepository } from './supabaseRepository';
 
 const DEFAULT_SETTINGS: AppSettings = {
   globalHourlyRate: 10,
-  currencySymbol: '$',
+  currencySymbol: '₡',
   theme: 'light',
   paymentMode: 'hourly',
 };
+
+const NETWORK_TIMEOUT_MS = 4000;
 
 type SyncOperation =
   | { type: 'saveEntry'; entry: TimeEntry }
@@ -18,15 +20,31 @@ type SyncOperation =
   | { type: 'setActiveShift'; shift: ActiveShift | null }
   | { type: 'saveSettings'; settings: AppSettings };
 
-interface CloudCacheData {
+export interface CloudCacheData {
   entries: TimeEntry[];
   settings: AppSettings;
   activeShift: ActiveShift | null;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms = NETWORK_TIMEOUT_MS): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Network timeout')), ms);
+    promise.then(
+      val => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      err => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 function isNetworkError(err: unknown): boolean {
   if (!navigator.onLine) return true;
-  if (err instanceof TypeError) return true; // Failed to fetch
+  if (err instanceof TypeError) return true;
   if (err && typeof err === 'object') {
     const msg = String((err as { message?: string }).message || '').toLowerCase();
     return (
@@ -62,7 +80,7 @@ export class OfflineSyncRepository implements ITimeRepository {
     this.onSyncComplete = callbacks?.onSyncComplete;
   }
 
-  private readCache(): CloudCacheData {
+  readCacheSnapshot(): CloudCacheData {
     try {
       const raw = localStorage.getItem(this.cacheKey);
       if (raw) {
@@ -80,7 +98,7 @@ export class OfflineSyncRepository implements ITimeRepository {
   }
 
   private writeCache(partial: Partial<CloudCacheData>): void {
-    const current = this.readCache();
+    const current = this.readCacheSnapshot();
     localStorage.setItem(this.cacheKey, JSON.stringify({ ...current, ...partial }));
   }
 
@@ -98,10 +116,13 @@ export class OfflineSyncRepository implements ITimeRepository {
     this.onPendingChange?.(queue.length);
   }
 
-  private enqueue(op: SyncOperation): void {
+  private enqueueAndSync(op: SyncOperation): void {
     const queue = this.readQueue();
     queue.push(op);
     this.writeQueue(queue);
+    if (navigator.onLine) {
+      void this.syncPendingQueue();
+    }
   }
 
   getPendingCount(): number {
@@ -113,37 +134,42 @@ export class OfflineSyncRepository implements ITimeRepository {
       return { synced: 0, remaining: this.readQueue().length };
     }
 
-    const queue = this.readQueue();
-    if (queue.length === 0) {
+    if (this.readQueue().length === 0) {
       return { synced: 0, remaining: 0 };
     }
 
     this.isSyncing = true;
-    let syncedCount = 0;
+    let totalSynced = 0;
 
     try {
-      for (let i = 0; i < queue.length; i++) {
-        const op = queue[i];
+      while (this.readQueue().length > 0) {
+        if (!navigator.onLine) break;
+        const batch = this.readQueue();
+        const op = batch[0];
+
         try {
-          await this.executeRemote(op);
-          syncedCount++;
+          await withTimeout(this.executeRemote(op));
+          totalSynced++;
+          // Eliminar solo el primer elemento actual (preserva operaciones nuevas que hayan entrado durante el await)
+          const latest = this.readQueue();
+          latest.shift();
+          this.writeQueue(latest);
         } catch (err) {
           if (isNetworkError(err)) {
-            // Se perdió la red en medio de la sincronización: conservar lo pendiente
-            const remaining = queue.slice(i);
-            this.writeQueue(remaining);
-            return { synced: syncedCount, remaining: remaining.length };
+            return { synced: totalSynced, remaining: this.readQueue().length };
           }
-          // Si es un error de integridad/regla (ej. registro ya no existe al borrar/actualizar),
-          // descartamos esa operación para no bloquear el resto de la cola.
           console.warn('Operación descartada durante sincronización:', op.type, err);
-          syncedCount++;
+          totalSynced++;
+          const latest = this.readQueue();
+          latest.shift();
+          this.writeQueue(latest);
         }
       }
 
-      this.writeQueue([]);
-      this.onSyncComplete?.();
-      return { synced: syncedCount, remaining: 0 };
+      if (totalSynced > 0 && this.readQueue().length === 0) {
+        this.onSyncComplete?.();
+      }
+      return { synced: totalSynced, remaining: this.readQueue().length };
     } finally {
       this.isSyncing = false;
     }
@@ -181,51 +207,33 @@ export class OfflineSyncRepository implements ITimeRepository {
   async getEntries(): Promise<TimeEntry[]> {
     if (navigator.onLine && this.readQueue().length === 0) {
       try {
-        const remoteEntries = await this.remote.getEntries();
+        const remoteEntries = await withTimeout(this.remote.getEntries());
         this.writeCache({ entries: remoteEntries });
         return remoteEntries;
       } catch (err) {
         if (!isNetworkError(err)) throw err;
       }
     }
-    return this.readCache().entries;
+    return this.readCacheSnapshot().entries;
   }
 
   async saveEntry(entry: TimeEntry): Promise<TimeEntry> {
-    const cache = this.readCache();
+    const cache = this.readCacheSnapshot();
     this.writeCache({ entries: [entry, ...cache.entries] });
-
-    if (navigator.onLine && this.readQueue().length === 0) {
-      try {
-        return await this.remote.saveEntry(entry);
-      } catch (err) {
-        if (!isNetworkError(err)) throw err;
-      }
-    }
-
-    this.enqueue({ type: 'saveEntry', entry });
+    this.enqueueAndSync({ type: 'saveEntry', entry });
     return entry;
   }
 
   async saveEntriesBatch(entries: TimeEntry[]): Promise<TimeEntry[]> {
     if (entries.length === 0) return [];
-    const cache = this.readCache();
+    const cache = this.readCacheSnapshot();
     this.writeCache({ entries: [...entries, ...cache.entries] });
-
-    if (navigator.onLine && this.readQueue().length === 0) {
-      try {
-        return await this.remote.saveEntriesBatch(entries);
-      } catch (err) {
-        if (!isNetworkError(err)) throw err;
-      }
-    }
-
-    this.enqueue({ type: 'saveEntriesBatch', entries });
+    this.enqueueAndSync({ type: 'saveEntriesBatch', entries });
     return entries;
   }
 
   async updateEntry(updated: TimeEntry): Promise<TimeEntry> {
-    const cache = this.readCache();
+    const cache = this.readCacheSnapshot();
     const existing = cache.entries.find(e => e.id === updated.id);
     if (existing && existing.status === 'closed') {
       throw new Error('No se puede modificar un horario cerrado.');
@@ -235,32 +243,14 @@ export class OfflineSyncRepository implements ITimeRepository {
     this.writeCache({
       entries: cache.entries.map(e => (e.id === updated.id ? withTimestamp : e)),
     });
-
-    if (navigator.onLine && this.readQueue().length === 0) {
-      try {
-        return await this.remote.updateEntry(withTimestamp);
-      } catch (err) {
-        if (!isNetworkError(err)) throw err;
-      }
-    }
-
-    this.enqueue({ type: 'updateEntry', entry: withTimestamp });
+    this.enqueueAndSync({ type: 'updateEntry', entry: withTimestamp });
     return withTimestamp;
   }
 
   async deleteEntry(id: string): Promise<boolean> {
-    const cache = this.readCache();
+    const cache = this.readCacheSnapshot();
     this.writeCache({ entries: cache.entries.filter(e => e.id !== id) });
-
-    if (navigator.onLine && this.readQueue().length === 0) {
-      try {
-        return await this.remote.deleteEntry(id);
-      } catch (err) {
-        if (!isNetworkError(err)) throw err;
-      }
-    }
-
-    this.enqueue({ type: 'deleteEntry', id });
+    this.enqueueAndSync({ type: 'deleteEntry', id });
     return true;
   }
 
@@ -268,7 +258,7 @@ export class OfflineSyncRepository implements ITimeRepository {
     if (ids.length === 0) return;
     const now = new Date().toISOString();
     const idSet = new Set(ids);
-    const cache = this.readCache();
+    const cache = this.readCacheSnapshot();
 
     this.writeCache({
       entries: cache.entries.map(e =>
@@ -277,22 +267,12 @@ export class OfflineSyncRepository implements ITimeRepository {
           : e
       ),
     });
-
-    if (navigator.onLine && this.readQueue().length === 0) {
-      try {
-        await this.remote.closeEntries(ids);
-        return;
-      } catch (err) {
-        if (!isNetworkError(err)) throw err;
-      }
-    }
-
-    this.enqueue({ type: 'closeEntries', ids });
+    this.enqueueAndSync({ type: 'closeEntries', ids });
   }
 
   async updateOpenEntriesRate(newRate: number): Promise<void> {
     const now = new Date().toISOString();
-    const cache = this.readCache();
+    const cache = this.readCacheSnapshot();
     this.writeCache({
       entries: cache.entries.map(e =>
         e.status === 'open'
@@ -306,72 +286,43 @@ export class OfflineSyncRepository implements ITimeRepository {
           : e
       ),
     });
-
-    if (navigator.onLine && this.readQueue().length === 0) {
-      try {
-        await this.remote.updateOpenEntriesRate(newRate);
-        return;
-      } catch (err) {
-        if (!isNetworkError(err)) throw err;
-      }
-    }
-
-    this.enqueue({ type: 'updateOpenEntriesRate', newRate });
+    this.enqueueAndSync({ type: 'updateOpenEntriesRate', newRate });
   }
 
   async getActiveShift(): Promise<ActiveShift | null> {
     if (navigator.onLine && this.readQueue().length === 0) {
       try {
-        const shift = await this.remote.getActiveShift();
+        const shift = await withTimeout(this.remote.getActiveShift());
         this.writeCache({ activeShift: shift });
         return shift;
       } catch (err) {
         if (!isNetworkError(err)) throw err;
       }
     }
-    return this.readCache().activeShift;
+    return this.readCacheSnapshot().activeShift;
   }
 
   async setActiveShift(shift: ActiveShift | null): Promise<void> {
     this.writeCache({ activeShift: shift });
-
-    if (navigator.onLine && this.readQueue().length === 0) {
-      try {
-        await this.remote.setActiveShift(shift);
-        return;
-      } catch (err) {
-        if (!isNetworkError(err)) throw err;
-      }
-    }
-
-    this.enqueue({ type: 'setActiveShift', shift });
+    this.enqueueAndSync({ type: 'setActiveShift', shift });
   }
 
   async getSettings(): Promise<AppSettings> {
     if (navigator.onLine && this.readQueue().length === 0) {
       try {
-        const settings = await this.remote.getSettings();
+        const settings = await withTimeout(this.remote.getSettings());
         this.writeCache({ settings });
         return settings;
       } catch (err) {
         if (!isNetworkError(err)) throw err;
       }
     }
-    return this.readCache().settings;
+    return this.readCacheSnapshot().settings;
   }
 
   async saveSettings(settings: AppSettings): Promise<AppSettings> {
     this.writeCache({ settings });
-
-    if (navigator.onLine && this.readQueue().length === 0) {
-      try {
-        return await this.remote.saveSettings(settings);
-      } catch (err) {
-        if (!isNetworkError(err)) throw err;
-      }
-    }
-
-    this.enqueue({ type: 'saveSettings', settings });
+    this.enqueueAndSync({ type: 'saveSettings', settings });
     return settings;
   }
 

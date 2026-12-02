@@ -23,7 +23,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_mj_profiles_email_lower
 CREATE TABLE IF NOT EXISTS public.mj_settings (
   user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
   global_hourly_rate numeric(12, 2) NOT NULL DEFAULT 10.00,
-  currency_symbol text NOT NULL DEFAULT '$',
+  currency_symbol text NOT NULL DEFAULT '₡',
   theme text NOT NULL DEFAULT 'light' CHECK (theme IN ('light', 'dark')),
   payment_mode text NOT NULL DEFAULT 'hourly' CHECK (payment_mode IN ('hourly', 'contract')),
   updated_at timestamptz NOT NULL DEFAULT now()

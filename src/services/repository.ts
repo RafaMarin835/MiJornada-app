@@ -8,7 +8,7 @@ const STORAGE_KEYS = {
 
 const DEFAULT_SETTINGS: AppSettings = {
   globalHourlyRate: 10,
-  currencySymbol: '$',
+  currencySymbol: '₡',
   theme: 'light',
   paymentMode: 'hourly',
 };
