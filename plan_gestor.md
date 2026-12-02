@@ -1,4 +1,4 @@
-# Plan Maestro: Gestor de Horas de Trabajo (`plan_gestor.md`)
+# Plan Maestro: MiJornada (`plan_gestor.md`)
 
 ## 1. Visión y Objetivo
 Aplicación web progresiva (**PWA**, *Mobile-First* y *Offline-First*) diseñada para gestionar horas trabajadas, calcular ganancias según tarifa por hora (con soporte estructural para contratos en el futuro), administrar cierres de horario inmutables por periodo y exportar reportes listos para Excel.

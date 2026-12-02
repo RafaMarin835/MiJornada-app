@@ -1,2 +1,2 @@
-# Gestor_Horas_Trabajo
+# MiJornada
 

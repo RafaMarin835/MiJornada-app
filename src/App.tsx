@@ -488,7 +488,7 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Respaldo_Gestor_Horas_${todayStr}.json`;
+    a.download = `Respaldo_MiJornada_${todayStr}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -522,7 +522,7 @@ export function App() {
       <header className="sticky top-0 z-20 border-b border-[var(--border-color)] bg-[var(--bg-card)]/90 backdrop-blur-md px-4 py-3">
         <div className="max-w-3xl mx-auto flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <h1 className="text-lg font-semibold tracking-tight">Gestor de Horas</h1>
+            <h1 className="text-lg font-semibold tracking-tight">MiJornada</h1>
             <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
               Offline / Local
             </span>
