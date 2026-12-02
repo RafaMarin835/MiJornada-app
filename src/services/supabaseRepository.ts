@@ -94,7 +94,7 @@ export class SupabaseTimeRepository implements ITimeRepository {
     const payload = mapToDb(entry, this.userId);
     const { data, error } = await this.client
       .from('mj_time_entries')
-      .insert(payload)
+      .upsert(payload, { onConflict: 'id' })
       .select()
       .single();
 
@@ -107,7 +107,7 @@ export class SupabaseTimeRepository implements ITimeRepository {
     const payload = entries.map(e => mapToDb(e, this.userId));
     const { data, error } = await this.client
       .from('mj_time_entries')
-      .insert(payload)
+      .upsert(payload, { onConflict: 'id' })
       .select();
 
     if (error) throw error;

@@ -101,18 +101,52 @@ export async function signInWithIdentifier(
   );
 }
 
-export async function fetchUserProfile(userId: string): Promise<AuthUserSummary | null> {
-  if (!supabase) return null;
-  const { data } = await supabase
-    .from('mj_profiles')
-    .select('id, username, email')
-    .eq('id', userId)
-    .maybeSingle();
+const CACHED_USER_KEY = 'gestor_cached_user';
 
-  return data ? { id: data.id, username: data.username, email: data.email } : null;
+export function getCachedUserProfile(): AuthUserSummary | null {
+  try {
+    const raw = localStorage.getItem(CACHED_USER_KEY);
+    return raw ? (JSON.parse(raw) as AuthUserSummary) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setCachedUserProfile(user: AuthUserSummary | null): void {
+  if (user) {
+    localStorage.setItem(CACHED_USER_KEY, JSON.stringify(user));
+  } else {
+    localStorage.removeItem(CACHED_USER_KEY);
+  }
+}
+
+export async function fetchUserProfile(userId: string): Promise<AuthUserSummary | null> {
+  if (!supabase) return getCachedUserProfile();
+  try {
+    const { data, error } = await supabase
+      .from('mj_profiles')
+      .select('id, username, email')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (error) return getCachedUserProfile();
+    if (data) {
+      const profile = { id: data.id, username: data.username, email: data.email };
+      setCachedUserProfile(profile);
+      return profile;
+    }
+  } catch {
+    return getCachedUserProfile();
+  }
+  return getCachedUserProfile();
 }
 
 export async function signOutCloud(): Promise<void> {
+  setCachedUserProfile(null);
   if (!supabase) return;
-  await supabase.auth.signOut();
+  try {
+    await supabase.auth.signOut();
+  } catch {
+    // Si cierra sesión sin red, igual limpiamos el caché local
+  }
 }

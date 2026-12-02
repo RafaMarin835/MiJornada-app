@@ -2,14 +2,17 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Play, Square, Plus, Trash2, Edit3, Download, Upload, FileSpreadsheet, 
   Sun, Moon, Lock, CheckCircle2, ChevronLeft, ChevronRight, AlertCircle, X, Calendar,
-  Cloud, LogOut, User, Settings, Palette, Type
+  Cloud, LogOut, User, Settings, Palette, Type, WifiOff, RefreshCw
 } from 'lucide-react';
 import type { AccentColor, ActiveShift, AppSettings, ITimeRepository, PeriodFilter, PeriodType, TimeEntry, UiScale } from './types/models';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { localRepository } from './services/repository';
 import { SupabaseTimeRepository } from './services/supabaseRepository';
+import { OfflineSyncRepository } from './services/offlineSyncRepository';
 import {
   fetchUserProfile,
+  getCachedUserProfile,
+  setCachedUserProfile,
   signInWithIdentifier,
   signOutCloud,
   signUpWithUsername,
@@ -137,38 +140,12 @@ export function App() {
   } | null>(null);
   const [migrating, setMigrating] = useState(false);
 
-  // Repositorio activo: nube si hay sesión, local si no
-  const activeRepo: ITimeRepository = useMemo(
-    () => (cloudUser ? new SupabaseTimeRepository(cloudUser.id) : localRepository),
-    [cloudUser]
-  );
+  // Estado de red y cola offline
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [syncingNow, setSyncingNow] = useState(false);
 
-  // Restaurar sesión de Supabase al cargar la app
-  useEffect(() => {
-    if (!supabase) return;
-    let mounted = true;
-    supabase.auth.getSession().then(async ({ data }) => {
-      if (!mounted) return;
-      if (data.session?.user) {
-        const profile = await fetchUserProfile(data.session.user.id);
-        if (mounted) {
-          setCloudUser(
-            profile || {
-              id: data.session.user.id,
-              username: (data.session.user.user_metadata?.username as string) || 'usuario',
-              email: data.session.user.email || '',
-            }
-          );
-        }
-      }
-      if (mounted) setAuthInitialized(true);
-    });
-    return () => {
-      mounted = false;
-    };
-  }, []);
-
-  // Carga de datos desde el repositorio activo (local o nube)
+  // Carga de datos desde el repositorio activo (local o nube offline-first)
   const loadFromRepository = async (repo: ITimeRepository) => {
     const loadedSettings = await repo.getSettings();
     setSettings(loadedSettings);
@@ -190,10 +167,98 @@ export function App() {
     setActiveShift(shift);
   };
 
+  // Repositorio en la nube con caché offline y cola de sincronización
+  const offlineCloudRepo = useMemo(() => {
+    if (!cloudUser) return null;
+    const repo = new OfflineSyncRepository(cloudUser.id, {
+      onPendingChange: setPendingSyncCount,
+      onSyncComplete: () => {
+        loadFromRepository(repo);
+      },
+    });
+    return repo;
+  }, [cloudUser]);
+
+  const activeRepo: ITimeRepository = offlineCloudRepo ?? localRepository;
+
+  // Restaurar sesión de Supabase (con respaldo en caché si estamos sin internet)
+  useEffect(() => {
+    if (!supabase) return;
+    let mounted = true;
+
+    async function restoreSession() {
+      try {
+        const { data } = await supabase!.auth.getSession();
+        if (!mounted) return;
+        if (data.session?.user) {
+          const profile = await fetchUserProfile(data.session.user.id);
+          const resolved: AuthUserSummary = profile || {
+            id: data.session.user.id,
+            username: (data.session.user.user_metadata?.username as string) || 'usuario',
+            email: data.session.user.email || '',
+          };
+          setCachedUserProfile(resolved);
+          if (mounted) setCloudUser(resolved);
+        } else if (!navigator.onLine) {
+          const cached = getCachedUserProfile();
+          if (cached && mounted) setCloudUser(cached);
+        }
+      } catch {
+        const cached = getCachedUserProfile();
+        if (cached && mounted) setCloudUser(cached);
+      } finally {
+        if (mounted) setAuthInitialized(true);
+      }
+    }
+
+    restoreSession();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Sincronización automática al recuperar internet y escucha de red
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      if (offlineCloudRepo) {
+        offlineCloudRepo.syncPendingQueue();
+      }
+    };
+    const handleOffline = () => setIsOnline(false);
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [offlineCloudRepo]);
+
   useEffect(() => {
     if (!authInitialized) return;
+    if (offlineCloudRepo) {
+      setPendingSyncCount(offlineCloudRepo.getPendingCount());
+      if (navigator.onLine && offlineCloudRepo.getPendingCount() > 0) {
+        offlineCloudRepo.syncPendingQueue().then(() => loadFromRepository(offlineCloudRepo));
+        return;
+      }
+    } else {
+      setPendingSyncCount(0);
+    }
     loadFromRepository(activeRepo);
-  }, [activeRepo, authInitialized]);
+  }, [activeRepo, offlineCloudRepo, authInitialized]);
+
+  const handleManualSync = async () => {
+    if (!offlineCloudRepo || !navigator.onLine || syncingNow) return;
+    setSyncingNow(true);
+    try {
+      await offlineCloudRepo.syncPendingQueue();
+      await loadFromRepository(offlineCloudRepo);
+    } finally {
+      setSyncingNow(false);
+    }
+  };
 
   // Procesar flujo post-login/registro (detectar datos locales y choques con la nube)
   const handlePostAuth = async (user: AuthUserSummary) => {
@@ -297,7 +362,11 @@ export function App() {
   };
 
   const handleLogout = async () => {
-    if (!confirm('¿Cerrar sesión? Al salir volverás al modo local en este dispositivo.')) return;
+    const msg =
+      pendingSyncCount > 0
+        ? `Tienes ${pendingSyncCount} cambio(s) pendiente(s) por subir a la nube. Si cierras sesión ahora no se subirán hasta que vuelvas a iniciar sesión con esta cuenta. ¿Cerrar sesión de todas formas?`
+        : '¿Cerrar sesión? Al salir volverás al modo local en este dispositivo.';
+    if (!confirm(msg)) return;
     await signOutCloud();
     setCloudUser(null);
   };
@@ -813,6 +882,34 @@ export function App() {
           </div>
         </div>
       </header>
+
+      {/* Banner discreto de estado Offline / Sincronización pendiente */}
+      {cloudUser && (!isOnline || pendingSyncCount > 0) && (
+        <div className="bg-amber-500/10 border-b border-amber-500/25 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+          <div className="max-w-3xl mx-auto flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <WifiOff className="w-4 h-4 shrink-0" />
+              <span>
+                {!isOnline
+                  ? `Sin conexión · Tus cambios se guardan en el dispositivo${
+                      pendingSyncCount > 0 ? ` (${pendingSyncCount} pendiente${pendingSyncCount > 1 ? 's' : ''})` : ''
+                    }`
+                  : `${pendingSyncCount} cambio(s) pendiente(s) por subir a la nube`}
+              </span>
+            </div>
+            {isOnline && pendingSyncCount > 0 && (
+              <button
+                onClick={handleManualSync}
+                disabled={syncingNow}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium transition-colors shrink-0 disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingNow ? 'animate-spin' : ''}`} />
+                <span>{syncingNow ? 'Subiendo...' : 'Sincronizar'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <main className="max-w-3xl mx-auto px-4 py-6 space-y-6">
         {/* SECCIÓN 1: Fichaje Rápido (Iniciar / Finalizar) & Agregar Manual */}
