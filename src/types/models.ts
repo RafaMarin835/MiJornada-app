@@ -1,5 +1,7 @@
 export type EntryStatus = 'open' | 'closed';
 export type PaymentMode = 'hourly' | 'contract';
+export type AccentColor = 'emerald' | 'blue' | 'violet' | 'amber' | 'rose';
+export type UiScale = 'normal' | 'large' | 'xlarge';
 
 export interface ActiveShift {
   startTime: string;      // ISO 8601 string (fecha y hora exacta en que se inició)

@@ -2,9 +2,9 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Play, Square, Plus, Trash2, Edit3, Download, Upload, FileSpreadsheet, 
   Sun, Moon, Lock, CheckCircle2, ChevronLeft, ChevronRight, AlertCircle, X, Calendar,
-  Cloud, LogOut, User
+  Cloud, LogOut, User, Settings, Palette, Type
 } from 'lucide-react';
-import type { ActiveShift, AppSettings, ITimeRepository, PeriodFilter, PeriodType, TimeEntry } from './types/models';
+import type { AccentColor, ActiveShift, AppSettings, ITimeRepository, PeriodFilter, PeriodType, TimeEntry, UiScale } from './types/models';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { localRepository } from './services/repository';
 import { SupabaseTimeRepository } from './services/supabaseRepository';
@@ -23,6 +23,37 @@ import {
 import { exportEntriesToExcel } from './utils/excelExport';
 
 const TIME_OPTIONS = generateTimeOptions30Min();
+const UI_PREFS_KEY = 'gestor_ui_prefs';
+
+const ACCENT_OPTIONS: { id: AccentColor; label: string; swatch: string }[] = [
+  { id: 'emerald', label: 'Verde', swatch: '#059669' },
+  { id: 'blue', label: 'Azul', swatch: '#2563eb' },
+  { id: 'violet', label: 'Morado', swatch: '#7c3aed' },
+  { id: 'amber', label: 'Ámbar', swatch: '#d97706' },
+  { id: 'rose', label: 'Rosa', swatch: '#e11d48' },
+];
+
+const SCALE_OPTIONS: { id: UiScale; label: string; px: string; desc: string }[] = [
+  { id: 'normal', label: 'Normal', px: '16px', desc: 'Estándar' },
+  { id: 'large', label: 'Grande', px: '18px', desc: '+12%' },
+  { id: 'xlarge', label: 'Muy grande', px: '20px', desc: '+25%' },
+];
+
+function loadUiPrefs(): { accentColor: AccentColor; uiScale: UiScale } {
+  try {
+    const raw = localStorage.getItem(UI_PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        accentColor: parsed.accentColor || 'emerald',
+        uiScale: parsed.uiScale || 'normal',
+      };
+    }
+  } catch {
+    // ignorar errores de lectura
+  }
+  return { accentColor: 'emerald', uiScale: 'normal' };
+}
 
 export function App() {
   // Estado principal
@@ -51,6 +82,26 @@ export function App() {
   const [tempRate, setTempRate] = useState<string>('10');
   const [tempCurrency, setTempCurrency] = useState<string>('$');
   const [showCloseConfirmModal, setShowCloseConfirmModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+
+  // Preferencias visuales y accesibilidad (persistidas localmente por dispositivo)
+  const initialUiPrefs = useMemo(() => loadUiPrefs(), []);
+  const [accentColor, setAccentColor] = useState<AccentColor>(initialUiPrefs.accentColor);
+  const [uiScale, setUiScale] = useState<UiScale>(initialUiPrefs.uiScale);
+
+  useEffect(() => {
+    document.documentElement.dataset.accent = accentColor;
+    const scaleItem = SCALE_OPTIONS.find(s => s.id === uiScale) || SCALE_OPTIONS[0];
+    document.documentElement.style.fontSize = scaleItem.px;
+    localStorage.setItem(UI_PREFS_KEY, JSON.stringify({ accentColor, uiScale }));
+  }, [accentColor, uiScale]);
+
+  const handleChangeCurrencyOnly = async (symbol: string) => {
+    const updated: AppSettings = { ...settings, currencySymbol: symbol };
+    setSettings(updated);
+    setTempCurrency(symbol);
+    await activeRepo.saveSettings(updated);
+  };
   
   // Formulario manual
   const [formDate, setFormDate] = useState(todayStr);
@@ -692,30 +743,17 @@ export function App() {
     <div className="min-h-screen bg-[var(--bg-main)] text-[var(--text-main)] transition-colors duration-200">
       {/* Header Superior Compacto */}
       <header className="sticky top-0 z-20 border-b border-[var(--border-color)] bg-[var(--bg-card)]/90 backdrop-blur-md px-4 py-3">
-        <div className="max-w-3xl mx-auto flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <h1 className="text-lg font-semibold tracking-tight">MiJornada</h1>
-            {cloudUser ? (
-              <span className="hidden sm:inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 font-medium">
-                <Cloud className="w-3 h-3" /> @{cloudUser.username}
-              </span>
-            ) : (
-              <span className="hidden sm:inline-block text-xs px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
-                Local
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5 sm:gap-2">
-            {/* Botón Cuenta / Nube */}
+        <div className="max-w-3xl mx-auto flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <h1 className="text-lg font-bold tracking-tight truncate">MiJornada</h1>
             {cloudUser ? (
               <button
-                onClick={handleLogout}
-                className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 transition-colors font-medium"
-                title={`Conectado como @${cloudUser.username} · Cerrar sesión`}
+                onClick={() => setShowSettingsModal(true)}
+                className="inline-flex items-center gap-1.5 text-sm px-2.5 py-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold border border-[var(--accent-border)] truncate max-w-[150px] sm:max-w-none"
+                title={`Conectado en la nube como @${cloudUser.username}`}
               >
-                <LogOut className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Salir</span>
+                <Cloud className="w-4 h-4 shrink-0" />
+                <span className="truncate">@{cloudUser.username}</span>
               </button>
             ) : (
               <button
@@ -723,51 +761,48 @@ export function App() {
                   setAuthError('');
                   setShowAuthModal(true);
                 }}
-                className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-main)] hover:border-blue-500 transition-colors font-medium"
-                title="Iniciar sesión para guardar en la nube (Supabase)"
+                className="inline-flex items-center gap-1.5 text-sm px-3 py-1 rounded-full bg-[var(--bg-main)] hover:border-[var(--accent)] border border-[var(--border-color)] text-[var(--text-main)] font-medium transition-colors"
+                title="No has iniciado sesión (guardado solo local). Toca para iniciar sesión o registrarte."
               >
-                <Cloud className="w-3.5 h-3.5 text-blue-500" />
-                <span>Nube</span>
+                <User className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                <span>Iniciar sesión</span>
               </button>
             )}
-            {/* Botón Tarifa Global y Moneda */}
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Botón Tarifa Global */}
             <button
               onClick={() => {
                 setTempRate(String(settings.globalHourlyRate));
                 setTempCurrency(settings.currencySymbol || '$');
                 setShowRateModal(true);
               }}
-              className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-main)] hover:border-emerald-500 transition-colors font-medium tabular-nums"
-              title="Configurar moneda y tarifa global"
+              className="flex items-center gap-1 text-xs sm:text-sm px-2.5 py-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-main)] hover:border-[var(--accent)] transition-colors font-medium tabular-nums"
+              title="Configurar tarifa global por hora"
             >
-              <span className="font-bold text-emerald-600 dark:text-emerald-400">{settings.currencySymbol}</span>
+              <span className="font-bold text-[var(--accent-text)]">{settings.currencySymbol}</span>
               <span>{settings.globalHourlyRate.toFixed(2)}/h</span>
             </button>
 
             {/* Selector de Tema */}
             <button
               onClick={toggleTheme}
-              className="p-1.5 rounded-lg border border-[var(--border-color)] hover:bg-[var(--border-color)]/30 transition-colors"
+              className="p-2 rounded-lg border border-[var(--border-color)] hover:bg-[var(--border-color)]/30 transition-colors"
               title="Cambiar tema claro/oscuro"
             >
               {settings.theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-400" />}
             </button>
 
-            {/* Respaldo JSON */}
+            {/* Botón de Configuraciones (Engranaje) */}
             <button
-              onClick={handleExportBackup}
-              className="p-1.5 rounded-lg border border-[var(--border-color)] hover:bg-[var(--border-color)]/30 transition-colors text-[var(--text-muted)] hover:text-[var(--text-main)]"
-              title="Descargar copia de seguridad JSON"
+              onClick={() => setShowSettingsModal(true)}
+              className="p-2 rounded-lg border border-[var(--border-color)] hover:bg-[var(--border-color)]/30 transition-colors text-[var(--text-main)]"
+              title="Configuraciones (Cuenta, Moneda, Color, Accesibilidad, Respaldos)"
             >
-              <Download className="w-4 h-4" />
+              <Settings className="w-4 h-4" />
             </button>
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              className="p-1.5 rounded-lg border border-[var(--border-color)] hover:bg-[var(--border-color)]/30 transition-colors text-[var(--text-muted)] hover:text-[var(--text-main)]"
-              title="Restaurar copia de seguridad JSON"
-            >
-              <Upload className="w-4 h-4" />
-            </button>
+
             <input 
               ref={fileInputRef} 
               type="file" 
@@ -792,7 +827,7 @@ export function App() {
               <div className="flex gap-2">
                 <button
                   onClick={handleStartShift}
-                  className="flex-1 sm:flex-initial flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2.5 rounded-xl font-medium text-sm transition-colors shadow-sm"
+                  className="flex-1 sm:flex-initial flex items-center justify-center gap-2 bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white px-5 py-2.5 rounded-xl font-medium text-sm transition-colors shadow-sm"
                 >
                   <Play className="w-4 h-4 fill-white" />
                   <span>Iniciar Horario</span>
@@ -808,11 +843,11 @@ export function App() {
               </div>
             </div>
           ) : (
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 bg-emerald-500/5 dark:bg-emerald-500/10 -m-2 p-4 rounded-xl border border-emerald-500/20">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 bg-[var(--accent)]/5 dark:bg-[var(--accent-soft)] -m-2 p-4 rounded-xl border border-emerald-500/20">
               <div className="flex items-center gap-3">
                 <span className="relative flex h-3.5 w-3.5">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-emerald-500"></span>
+                  <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-[var(--accent)]"></span>
                 </span>
                 <div>
                   <div className="flex items-center gap-2">
@@ -869,7 +904,7 @@ export function App() {
                     onClick={() => setPeriodFilter(prev => ({ ...prev, type, selectedDays: [] }))}
                     className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
                       isActive 
-                        ? 'bg-emerald-600 text-white shadow-xs' 
+                        ? 'bg-[var(--accent)] text-white shadow-xs' 
                         : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
                     }`}
                   >
@@ -912,7 +947,7 @@ export function App() {
                 className="flex items-center gap-1.5 hover:text-emerald-600 dark:hover:text-emerald-400 p-1 -m-1 rounded-lg transition-colors group"
                 title="Desplegar calendario para elegir fecha"
               >
-                <Calendar className="w-4 h-4 text-emerald-600 dark:text-emerald-400 group-hover:scale-110 transition-transform" />
+                <Calendar className="w-4 h-4 text-[var(--accent-text)] group-hover:scale-110 transition-transform" />
                 <span className="text-sm font-semibold tracking-tight">{currentPeriodInfo.label}</span>
               </button>
               {/* Input de fecha oculto pero accesible para activar el selector nativo */}
@@ -965,7 +1000,7 @@ export function App() {
                     onClick={() => toggleSelectDay(dayStr)}
                     className={`flex flex-col items-center justify-center min-w-[44px] py-1.5 px-2 rounded-xl text-xs transition-all border ${
                       isSelected
-                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                        ? 'bg-[var(--accent)] text-white border-[var(--accent)] shadow-xs'
                         : isToday
                         ? 'bg-[var(--bg-card)] border-emerald-500 font-bold'
                         : 'bg-[var(--bg-card)] border-[var(--border-color)] text-[var(--text-muted)] hover:border-[var(--text-muted)]'
@@ -975,7 +1010,7 @@ export function App() {
                     <span className="text-sm font-medium tabular-nums">{d}</span>
                     <div className="flex gap-0.5 mt-0.5 h-1">
                       {hasClosed && <span className="w-1 h-1 rounded-full bg-slate-400"></span>}
-                      {hasOpen && <span className="w-1 h-1 rounded-full bg-emerald-500"></span>}
+                      {hasOpen && <span className="w-1 h-1 rounded-full bg-[var(--accent)]"></span>}
                     </div>
                   </button>
                 );
@@ -988,7 +1023,7 @@ export function App() {
         <section className="grid grid-cols-2 sm:grid-cols-3 gap-3">
           <div className="bg-[var(--bg-card)] p-4 rounded-2xl border border-[var(--border-color)]">
             <span className="text-xs font-medium text-[var(--text-muted)]">Ganancia Total</span>
-            <div className="text-xl sm:text-2xl font-bold tracking-tight text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums">
+            <div className="text-xl sm:text-2xl font-bold tracking-tight text-[var(--accent-text)] mt-1 tabular-nums">
               {settings.currencySymbol}{stats.totalEarnings.toFixed(2)}
             </div>
             <span className="text-[11px] text-[var(--text-muted)] mt-0.5 block">
@@ -1009,8 +1044,8 @@ export function App() {
           <div className="col-span-2 sm:col-span-1 bg-[var(--bg-card)] p-4 rounded-2xl border border-[var(--border-color)] flex flex-col justify-between">
             <span className="text-xs font-medium text-[var(--text-muted)]">Estado de Horarios</span>
             <div className="flex items-center justify-between text-xs mt-2">
-              <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400">
-                <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+              <span className="flex items-center gap-1.5 text-[var(--accent-text)]">
+                <span className="w-2 h-2 rounded-full bg-[var(--accent)]"></span>
                 Abiertos: <strong>{stats.openCount}</strong> ({settings.currencySymbol}{stats.openEarnings})
               </span>
             </div>
@@ -1043,7 +1078,7 @@ export function App() {
 
             <button
               onClick={() => exportEntriesToExcel(filteredEntries, currentPeriodInfo.label, settings.currencySymbol)}
-              className="flex items-center gap-1.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg font-medium transition-colors shadow-xs"
+              className="flex items-center gap-1.5 text-xs bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white px-3 py-1.5 rounded-lg font-medium transition-colors shadow-xs"
               title="Descargar reporte en formato Excel .xlsx"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -1059,7 +1094,7 @@ export function App() {
               <p className="text-sm text-[var(--text-muted)]">No hay horarios registrados en este periodo.</p>
               <button
                 onClick={openCreateModal}
-                className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+                className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent-text)] hover:underline"
               >
                 <Plus className="w-3.5 h-3.5" />
                 Registrar horario manualmente
@@ -1075,7 +1110,7 @@ export function App() {
                   className={`bg-[var(--bg-card)] rounded-xl p-3.5 border transition-all ${
                     isClosed 
                       ? 'border-[var(--border-color)]/60 opacity-90' 
-                      : 'border-emerald-500/30 shadow-xs'
+                      : 'border-[var(--accent-border)] shadow-xs'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-3">
@@ -1089,7 +1124,7 @@ export function App() {
                             <Lock className="w-2.5 h-2.5" /> Cerrado
                           </span>
                         ) : (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)]">
                             Abierto
                           </span>
                         )}
@@ -1121,7 +1156,7 @@ export function App() {
 
                     {/* Ganancia y Acciones */}
                     <div className="text-right flex flex-col items-end gap-1.5">
-                      <div className="text-base font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                      <div className="text-base font-bold text-[var(--accent-text)] tabular-nums">
                         {settings.currencySymbol}{entry.earnings.toFixed(2)}
                       </div>
                       <span className="text-[10px] text-[var(--text-muted)] tabular-nums">
@@ -1141,7 +1176,7 @@ export function App() {
                             </button>
                             <button
                               onClick={() => openEditModal(entry)}
-                              className="p-1 rounded-md text-[var(--text-muted)] hover:text-emerald-600 hover:bg-emerald-500/10 transition-colors"
+                              className="p-1 rounded-md text-[var(--text-muted)] hover:text-emerald-600 hover:bg-[var(--accent-soft)] transition-colors"
                               title="Editar horario"
                             >
                               <Edit3 className="w-3.5 h-3.5" />
@@ -1323,7 +1358,7 @@ export function App() {
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium transition-colors"
+                  className="flex-1 px-4 py-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-sm font-medium transition-colors"
                 >
                   {editingEntry ? 'Guardar Cambios' : 'Agregar Horario'}
                 </button>
@@ -1353,7 +1388,7 @@ export function App() {
                   onClick={() => setTempCurrency('₡')}
                   className={`py-2 px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-1.5 transition-all ${
                     tempCurrency === '₡'
-                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                      ? 'bg-[var(--accent)] text-white border-[var(--accent)] shadow-xs'
                       : 'border-[var(--border-color)] hover:bg-[var(--border-color)]/30'
                   }`}
                 >
@@ -1366,7 +1401,7 @@ export function App() {
                   onClick={() => setTempCurrency('$')}
                   className={`py-2 px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-1.5 transition-all ${
                     tempCurrency === '$'
-                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                      ? 'bg-[var(--accent)] text-white border-[var(--accent)] shadow-xs'
                       : 'border-[var(--border-color)] hover:bg-[var(--border-color)]/30'
                   }`}
                 >
@@ -1402,7 +1437,7 @@ export function App() {
 
               <button
                 onClick={() => handleUpdateGlobalRate(true)}
-                className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium transition-colors text-left flex items-center justify-between shadow-xs"
+                className="w-full py-2.5 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium transition-colors text-left flex items-center justify-between shadow-xs"
               >
                 <div>
                   <span className="block font-semibold">Aplicar a futuros Y actualizar abiertos</span>
@@ -1659,6 +1694,221 @@ export function App() {
                   Ignora los datos locales de este dispositivo y carga solo los de tu cuenta
                 </span>
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 6: Configuraciones Generales */}
+      {showSettingsModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div className="bg-[var(--bg-card)] rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 border border-[var(--border-color)] shadow-xl animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between pb-3 border-b border-[var(--border-color)]">
+              <div className="flex items-center gap-2">
+                <Settings className="w-5 h-5 text-[var(--accent-text)]" />
+                <h3 className="font-semibold text-base">Configuración</h3>
+              </div>
+              <button
+                onClick={() => setShowSettingsModal(false)}
+                className="p-1.5 rounded-lg text-[var(--text-muted)] hover:bg-[var(--border-color)]/40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-5 pt-4">
+              {/* 1. Cuenta en la Nube */}
+              <div className="p-3.5 rounded-xl border border-[var(--border-color)] bg-[var(--bg-main)] space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Cuenta y Sincronización
+                  </span>
+                  {cloudUser ? (
+                    <span className="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold">
+                      <Cloud className="w-3.5 h-3.5" /> En línea
+                    </span>
+                  ) : (
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-slate-500/15 text-[var(--text-muted)] font-medium">
+                      Sin sesión (Local)
+                    </span>
+                  )}
+                </div>
+
+                {cloudUser ? (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-9 h-9 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center shrink-0">
+                        <User className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold truncate">@{cloudUser.username}</p>
+                        <p className="text-xs text-[var(--text-muted)] truncate">{cloudUser.email}</p>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => {
+                        setShowSettingsModal(false);
+                        handleLogout();
+                      }}
+                      className="w-full py-2.5 px-4 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 text-sm font-medium flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <LogOut className="w-4 h-4" />
+                      <span>Cerrar sesión</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <p className="text-xs text-[var(--text-muted)]">
+                      Inicia sesión o regístrate para respaldar tus horas en la nube y usarlas desde cualquier dispositivo.
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        onClick={() => {
+                          setShowSettingsModal(false);
+                          setAuthMode('login');
+                          setAuthError('');
+                          setShowAuthModal(true);
+                        }}
+                        className="py-2.5 px-3 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors shadow-xs"
+                      >
+                        <User className="w-4 h-4" />
+                        <span>Iniciar sesión</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          setShowSettingsModal(false);
+                          setAuthMode('register');
+                          setAuthError('');
+                          setShowAuthModal(true);
+                        }}
+                        className="py-2.5 px-3 rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] hover:border-[var(--accent)] text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <Cloud className="w-4 h-4 text-[var(--accent-text)]" />
+                        <span>Registrarse</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 2. Moneda */}
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">
+                  Moneda
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleChangeCurrencyOnly('₡')}
+                    className={`py-2.5 px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                      settings.currencySymbol === '₡'
+                        ? 'bg-[var(--accent)] text-white border-[var(--accent)] shadow-xs'
+                        : 'border-[var(--border-color)] hover:bg-[var(--border-color)]/30'
+                    }`}
+                  >
+                    <span className="text-base font-bold">₡</span>
+                    <span>Colones</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleChangeCurrencyOnly('$')}
+                    className={`py-2.5 px-3 rounded-xl border text-sm font-semibold flex items-center justify-center gap-1.5 transition-all ${
+                      settings.currencySymbol === '$'
+                        ? 'bg-[var(--accent)] text-white border-[var(--accent)] shadow-xs'
+                        : 'border-[var(--border-color)] hover:bg-[var(--border-color)]/30'
+                    }`}
+                  >
+                    <span className="text-base font-bold">$</span>
+                    <span>Dólares</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 3. Color representativo */}
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">
+                  <Palette className="w-3.5 h-3.5" />
+                  <span>Color de la aplicación</span>
+                </label>
+                <div className="grid grid-cols-5 gap-2">
+                  {ACCENT_OPTIONS.map((opt) => {
+                    const selected = accentColor === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setAccentColor(opt.id)}
+                        className={`flex flex-col items-center gap-1.5 py-2 px-1 rounded-xl border text-xs font-medium transition-all ${
+                          selected
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                            : 'border-[var(--border-color)] hover:bg-[var(--border-color)]/30 text-[var(--text-muted)]'
+                        }`}
+                      >
+                        <span
+                          className="w-5 h-5 rounded-full border border-black/10 shadow-xs"
+                          style={{ backgroundColor: opt.swatch }}
+                        />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 4. Accesibilidad (Tamaño de texto e íconos) */}
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">
+                  <Type className="w-3.5 h-3.5" />
+                  <span>Accesibilidad · Tamaño de texto e íconos</span>
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {SCALE_OPTIONS.map((opt) => {
+                    const selected = uiScale === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setUiScale(opt.id)}
+                        className={`py-2 px-2 rounded-xl border text-center transition-all ${
+                          selected
+                            ? 'bg-[var(--accent)] text-white border-[var(--accent)] shadow-xs'
+                            : 'border-[var(--border-color)] hover:bg-[var(--border-color)]/30'
+                        }`}
+                      >
+                        <span className="block text-xs font-semibold">{opt.label}</span>
+                        <span className={`block text-[10px] ${selected ? 'text-white/80' : 'text-[var(--text-muted)]'}`}>
+                          {opt.desc}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 5. Respaldo JSON */}
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2">
+                  Respaldo de datos (JSON)
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={handleExportBackup}
+                    className="py-2.5 px-3 rounded-xl border border-[var(--border-color)] hover:bg-[var(--border-color)]/30 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Exportar JSON</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="py-2.5 px-3 rounded-xl border border-[var(--border-color)] hover:bg-[var(--border-color)]/30 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Upload className="w-4 h-4" />
+                    <span>Importar JSON</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
