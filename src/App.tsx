@@ -1,10 +1,20 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Play, Square, Plus, Trash2, Edit3, Download, Upload, FileSpreadsheet, 
-  Sun, Moon, Lock, CheckCircle2, ChevronLeft, ChevronRight, AlertCircle, X, Calendar
+  Sun, Moon, Lock, CheckCircle2, ChevronLeft, ChevronRight, AlertCircle, X, Calendar,
+  Cloud, LogOut, User
 } from 'lucide-react';
-import type { ActiveShift, AppSettings, PeriodFilter, PeriodType, TimeEntry } from './types/models';
-import { repository } from './services/repository';
+import type { ActiveShift, AppSettings, ITimeRepository, PeriodFilter, PeriodType, TimeEntry } from './types/models';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
+import { localRepository } from './services/repository';
+import { SupabaseTimeRepository } from './services/supabaseRepository';
+import {
+  fetchUserProfile,
+  signInWithIdentifier,
+  signOutCloud,
+  signUpWithUsername,
+  type AuthUserSummary,
+} from './services/authService';
 import { 
   calculateDuration, calculateEarnings, checkOverlap, formatDateISO, 
   formatDisplayDate, formatDurationReadable, formatTimeHM, generateTimeOptions30Min, getBiweekRange, 
@@ -54,30 +64,192 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const datePickerRef = useRef<HTMLInputElement>(null);
 
-  // Carga inicial
-  useEffect(() => {
-    async function loadData() {
-      const loadedSettings = await repository.getSettings();
-      setSettings(loadedSettings);
-      setTempRate(String(loadedSettings.globalHourlyRate));
-      setTempCurrency(loadedSettings.currencySymbol || '$');
-      setFormRate(String(loadedSettings.globalHourlyRate));
+  // Estado de Autenticación y Nube (Supabase)
+  const [cloudUser, setCloudUser] = useState<AuthUserSummary | null>(null);
+  const [authInitialized, setAuthInitialized] = useState(!isSupabaseConfigured);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authIdentifier, setAuthIdentifier] = useState('');
+  const [authUsername, setAuthUsername] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
-      // Aplicar tema
-      if (loadedSettings.theme === 'dark') {
-        document.documentElement.classList.add('dark');
+  // Migración de datos locales -> nube al iniciar sesión / registrarse
+  const [pendingMigration, setPendingMigration] = useState<{
+    user: AuthUserSummary;
+    cloudRepo: SupabaseTimeRepository;
+    nonConflicting: TimeEntry[];
+    conflicting: TimeEntry[];
+    localShift: ActiveShift | null;
+  } | null>(null);
+  const [migrating, setMigrating] = useState(false);
+
+  // Repositorio activo: nube si hay sesión, local si no
+  const activeRepo: ITimeRepository = useMemo(
+    () => (cloudUser ? new SupabaseTimeRepository(cloudUser.id) : localRepository),
+    [cloudUser]
+  );
+
+  // Restaurar sesión de Supabase al cargar la app
+  useEffect(() => {
+    if (!supabase) return;
+    let mounted = true;
+    supabase.auth.getSession().then(async ({ data }) => {
+      if (!mounted) return;
+      if (data.session?.user) {
+        const profile = await fetchUserProfile(data.session.user.id);
+        if (mounted) {
+          setCloudUser(
+            profile || {
+              id: data.session.user.id,
+              username: (data.session.user.user_metadata?.username as string) || 'usuario',
+              email: data.session.user.email || '',
+            }
+          );
+        }
+      }
+      if (mounted) setAuthInitialized(true);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Carga de datos desde el repositorio activo (local o nube)
+  const loadFromRepository = async (repo: ITimeRepository) => {
+    const loadedSettings = await repo.getSettings();
+    setSettings(loadedSettings);
+    setTempRate(String(loadedSettings.globalHourlyRate));
+    setTempCurrency(loadedSettings.currencySymbol || '$');
+    setFormRate(String(loadedSettings.globalHourlyRate));
+
+    if (loadedSettings.theme === 'dark') {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+
+    const [loadedEntries, shift] = await Promise.all([
+      repo.getEntries(),
+      repo.getActiveShift(),
+    ]);
+    setEntries(loadedEntries);
+    setActiveShift(shift);
+  };
+
+  useEffect(() => {
+    if (!authInitialized) return;
+    loadFromRepository(activeRepo);
+  }, [activeRepo, authInitialized]);
+
+  // Procesar flujo post-login/registro (detectar datos locales y choques con la nube)
+  const handlePostAuth = async (user: AuthUserSummary) => {
+    const cloudRepo = new SupabaseTimeRepository(user.id);
+    const [localEntries, localShift] = await Promise.all([
+      localRepository.getEntries(),
+      localRepository.getActiveShift(),
+    ]);
+
+    if (localEntries.length === 0 && !localShift) {
+      setCloudUser(user);
+      setShowAuthModal(false);
+      return;
+    }
+
+    const cloudEntries = await cloudRepo.getEntries();
+    const acceptedForUpload: TimeEntry[] = [];
+    const conflicting: TimeEntry[] = [];
+
+    for (const localEntry of localEntries) {
+      const collidesWithCloud = checkOverlap(
+        localEntry.date,
+        localEntry.startTime,
+        localEntry.endTime,
+        cloudEntries
+      );
+      const collidesWithAccepted = checkOverlap(
+        localEntry.date,
+        localEntry.startTime,
+        localEntry.endTime,
+        acceptedForUpload
+      );
+
+      if (collidesWithCloud || collidesWithAccepted) {
+        conflicting.push(localEntry);
       } else {
-        document.documentElement.classList.remove('dark');
+        acceptedForUpload.push(localEntry);
+      }
+    }
+
+    setShowAuthModal(false);
+    setPendingMigration({
+      user,
+      cloudRepo,
+      nonConflicting: acceptedForUpload,
+      conflicting,
+      localShift,
+    });
+  };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthSubmitting(true);
+
+    try {
+      let user: AuthUserSummary;
+      if (authMode === 'login') {
+        user = await signInWithIdentifier(authIdentifier, authPassword);
+      } else {
+        if (authPassword.length < 6) {
+          throw new Error('La contraseña debe tener al menos 6 caracteres.');
+        }
+        user = await signUpWithUsername(authUsername, authEmail, authPassword);
       }
 
-      const loadedEntries = await repository.getEntries();
-      setEntries(loadedEntries);
-
-      const shift = await repository.getActiveShift();
-      setActiveShift(shift);
+      setAuthPassword('');
+      await handlePostAuth(user);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Error de autenticación.';
+      setAuthError(message);
+    } finally {
+      setAuthSubmitting(false);
     }
-    loadData();
-  }, []);
+  };
+
+  const handleConfirmMigration = async (uploadLocal: boolean) => {
+    if (!pendingMigration) return;
+    setMigrating(true);
+    try {
+      const { user, cloudRepo, nonConflicting, localShift } = pendingMigration;
+      if (uploadLocal) {
+        if (nonConflicting.length > 0) {
+          await cloudRepo.saveEntriesBatch(nonConflicting);
+        }
+        if (localShift) {
+          const existingCloudShift = await cloudRepo.getActiveShift();
+          if (!existingCloudShift) {
+            await cloudRepo.setActiveShift(localShift);
+          }
+        }
+      }
+      await localRepository.clearEntriesAndShift();
+      setPendingMigration(null);
+      setCloudUser(user);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Error al sincronizar con la nube.');
+    } finally {
+      setMigrating(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (!confirm('¿Cerrar sesión? Al salir volverás al modo local en este dispositivo.')) return;
+    await signOutCloud();
+    setCloudUser(null);
+  };
 
   // Timer para turno activo (calcula tiempo transcurrido en minutos)
   useEffect(() => {
@@ -101,7 +273,7 @@ export function App() {
     const newTheme: 'light' | 'dark' = settings.theme === 'light' ? 'dark' : 'light';
     const updated: AppSettings = { ...settings, theme: newTheme };
     setSettings(updated);
-    await repository.saveSettings(updated);
+    await activeRepo.saveSettings(updated);
     if (newTheme === 'dark') {
       document.documentElement.classList.add('dark');
     } else {
@@ -116,7 +288,7 @@ export function App() {
       startTime: now.toISOString(),
       hourlyRate: settings.globalHourlyRate,
     };
-    await repository.setActiveShift(shift);
+    await activeRepo.setActiveShift(shift);
     setActiveShift(shift);
   };
 
@@ -159,8 +331,8 @@ export function App() {
       updatedAt: new Date().toISOString(),
     };
 
-    await repository.saveEntry(newEntry);
-    await repository.setActiveShift(null);
+    await activeRepo.saveEntry(newEntry);
+    await activeRepo.setActiveShift(null);
     setActiveShift(null);
     setEntries(prev => [newEntry, ...prev]);
   };
@@ -168,7 +340,7 @@ export function App() {
   // Cancelar turno en vivo sin guardar
   const handleCancelShift = async () => {
     if (confirm('¿Deseas descartar el turno activo sin guardarlo?')) {
-      await repository.setActiveShift(null);
+      await activeRepo.setActiveShift(null);
       setActiveShift(null);
     }
   };
@@ -225,7 +397,7 @@ export function App() {
         note: formNote.trim() || undefined,
         updatedAt: new Date().toISOString(),
       };
-      await repository.updateEntry(updated);
+      await activeRepo.updateEntry(updated);
       setEntries(prev => prev.map(item => item.id === updated.id ? updated : item));
     } else {
       // Crear nuevo
@@ -245,7 +417,7 @@ export function App() {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
-      await repository.saveEntry(newEntry);
+      await activeRepo.saveEntry(newEntry);
       setEntries(prev => [newEntry, ...prev]);
     }
 
@@ -287,7 +459,7 @@ export function App() {
   const handleDeleteEntry = async (entry: TimeEntry) => {
     const estadoTexto = entry.status === 'closed' ? 'CERRADO' : 'abierto';
     if (confirm(`¿Eliminar el horario ${estadoTexto} del ${formatDisplayDate(entry.date)} (${entry.startTime} - ${entry.endTime})?`)) {
-      await repository.deleteEntry(entry.id);
+      await activeRepo.deleteEntry(entry.id);
       setEntries(prev => prev.filter(e => e.id !== entry.id));
     }
   };
@@ -306,11 +478,11 @@ export function App() {
       currencySymbol: tempCurrency
     };
     setSettings(updatedSettings);
-    await repository.saveSettings(updatedSettings);
+    await activeRepo.saveSettings(updatedSettings);
 
     if (applyToOpenEntries) {
-      await repository.updateOpenEntriesRate(newRate);
-      const reloaded = await repository.getEntries();
+      await activeRepo.updateOpenEntriesRate(newRate);
+      const reloaded = await activeRepo.getEntries();
       setEntries(reloaded);
     }
 
@@ -454,8 +626,8 @@ export function App() {
       return;
     }
 
-    await repository.closeEntries(openIds);
-    const reloaded = await repository.getEntries();
+    await activeRepo.closeEntries(openIds);
+    const reloaded = await activeRepo.getEntries();
     setEntries(reloaded);
     setShowCloseConfirmModal(false);
   };
@@ -463,8 +635,8 @@ export function App() {
   // Cierre individual de un horario
   const handleCloseSingleEntry = async (entry: TimeEntry) => {
     if (confirm(`¿Cerrar el horario del ${formatDisplayDate(entry.date)}? Una vez cerrado no podrá modificarse (aunque sí podrá eliminarse si lo requieres).`)) {
-      await repository.closeEntries([entry.id]);
-      const reloaded = await repository.getEntries();
+      await activeRepo.closeEntries([entry.id]);
+      const reloaded = await activeRepo.getEntries();
       setEntries(reloaded);
     }
   };
@@ -483,7 +655,7 @@ export function App() {
 
   // Exportar respaldo JSON
   const handleExportBackup = async () => {
-    const jsonStr = await repository.exportBackup();
+    const jsonStr = await activeRepo.exportBackup();
     const blob = new Blob([jsonStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -501,12 +673,12 @@ export function App() {
     const reader = new FileReader();
     reader.onload = async (event) => {
       const content = event.target?.result as string;
-      const success = await repository.importBackup(content);
+      const success = await activeRepo.importBackup(content);
       if (success) {
         alert('Respaldo restaurado con éxito.');
-        const reloaded = await repository.getEntries();
+        const reloaded = await activeRepo.getEntries();
         setEntries(reloaded);
-        const st = await repository.getSettings();
+        const st = await activeRepo.getSettings();
         setSettings(st);
       } else {
         alert('Archivo de respaldo no válido.');
@@ -523,12 +695,41 @@ export function App() {
         <div className="max-w-3xl mx-auto flex items-center justify-between">
           <div className="flex items-center gap-2">
             <h1 className="text-lg font-semibold tracking-tight">MiJornada</h1>
-            <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
-              Offline / Local
-            </span>
+            {cloudUser ? (
+              <span className="hidden sm:inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 font-medium">
+                <Cloud className="w-3 h-3" /> @{cloudUser.username}
+              </span>
+            ) : (
+              <span className="hidden sm:inline-block text-xs px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-medium">
+                Local
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            {/* Botón Cuenta / Nube */}
+            {cloudUser ? (
+              <button
+                onClick={handleLogout}
+                className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 transition-colors font-medium"
+                title={`Conectado como @${cloudUser.username} · Cerrar sesión`}
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Salir</span>
+              </button>
+            ) : (
+              <button
+                onClick={() => {
+                  setAuthError('');
+                  setShowAuthModal(true);
+                }}
+                className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-main)] hover:border-blue-500 transition-colors font-medium"
+                title="Iniciar sesión para guardar en la nube (Supabase)"
+              >
+                <Cloud className="w-3.5 h-3.5 text-blue-500" />
+                <span>Nube</span>
+              </button>
+            )}
             {/* Botón Tarifa Global y Moneda */}
             <button
               onClick={() => {
@@ -1247,6 +1448,216 @@ export function App() {
                 className="flex-1 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium transition-colors shadow-xs"
               >
                 Confirmar Cierre
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 4: Autenticación Nube (Supabase) */}
+      {showAuthModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div className="bg-[var(--bg-card)] rounded-2xl max-w-sm w-full p-5 border border-[var(--border-color)] shadow-xl animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between pb-3 border-b border-[var(--border-color)]">
+              <div className="flex items-center gap-2">
+                <Cloud className="w-4 h-4 text-blue-500" />
+                <h3 className="font-semibold text-base">
+                  {authMode === 'login' ? 'Iniciar Sesión (Nube)' : 'Crear Cuenta (Nube)'}
+                </h3>
+              </div>
+              <button
+                onClick={() => setShowAuthModal(false)}
+                className="p-1 rounded-lg text-[var(--text-muted)] hover:bg-[var(--border-color)]/40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {!isSupabaseConfigured ? (
+              <div className="pt-4 space-y-3">
+                <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-500/10 text-amber-700 dark:text-amber-400 text-xs">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    Falta configurar las variables <code>VITE_SUPABASE_URL</code> y{' '}
+                    <code>VITE_SUPABASE_ANON_KEY</code> en tu entorno local o en Vercel. Mientras tanto puedes seguir usando el modo local.
+                  </span>
+                </div>
+                <button
+                  onClick={() => setShowAuthModal(false)}
+                  className="w-full py-2 rounded-xl border border-[var(--border-color)] text-xs font-medium"
+                >
+                  Entendido
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleAuthSubmit} className="space-y-3.5 pt-4">
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-main)] border border-[var(--border-color)]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('login');
+                      setAuthError('');
+                    }}
+                    className={`py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                      authMode === 'login'
+                        ? 'bg-blue-600 text-white shadow-xs'
+                        : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    Iniciar Sesión
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('register');
+                      setAuthError('');
+                    }}
+                    className={`py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                      authMode === 'register'
+                        ? 'bg-blue-600 text-white shadow-xs'
+                        : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    Registrarse
+                  </button>
+                </div>
+
+                {authError && (
+                  <div className="flex items-start gap-2 p-2.5 rounded-xl bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-medium">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{authError}</span>
+                  </div>
+                )}
+
+                {authMode === 'login' ? (
+                  <div>
+                    <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                      Usuario o Correo
+                    </label>
+                    <div className="relative">
+                      <User className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-2.5" />
+                      <input
+                        type="text"
+                        required
+                        placeholder="Ej. rafael o correo@ejemplo.com"
+                        value={authIdentifier}
+                        onChange={(e) => setAuthIdentifier(e.target.value)}
+                        className="w-full pl-9 pr-3 py-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-main)] text-sm"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                        Nombre de Usuario
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        minLength={3}
+                        placeholder="Ej. rafael"
+                        value={authUsername}
+                        onChange={(e) => setAuthUsername(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-main)] text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                        Correo (opcional)
+                      </label>
+                      <input
+                        type="email"
+                        placeholder="Si lo dejas vacío entras con tu usuario"
+                        value={authEmail}
+                        onChange={(e) => setAuthEmail(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-main)] text-sm"
+                      />
+                    </div>
+                  </>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                    Contraseña
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    placeholder="Mínimo 6 caracteres"
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-main)] text-sm"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-medium transition-colors shadow-xs"
+                >
+                  {authSubmitting
+                    ? 'Conectando...'
+                    : authMode === 'login'
+                    ? 'Entrar a la Nube'
+                    : 'Crear Cuenta y Conectar'}
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 5: Sincronización de Datos Locales al Iniciar Sesión */}
+      {pendingMigration && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div className="bg-[var(--bg-card)] rounded-2xl max-w-md w-full p-5 border border-[var(--border-color)] shadow-xl animate-in fade-in zoom-in-95 duration-150">
+            <div className="w-10 h-10 rounded-full bg-blue-500/10 text-blue-600 flex items-center justify-center mb-3">
+              <Cloud className="w-5 h-5" />
+            </div>
+
+            <h3 className="font-semibold text-base mb-1">Sincronizar Horarios Locales</h3>
+            <p className="text-xs text-[var(--text-muted)] mb-3">
+              Conectado como <strong>@{pendingMigration.user.username}</strong>. Tienes{' '}
+              <strong>{pendingMigration.nonConflicting.length + pendingMigration.conflicting.length}</strong>{' '}
+              horario(s) guardado(s) localmente en este dispositivo.
+            </p>
+
+            {pendingMigration.conflicting.length > 0 && (
+              <div className="p-2.5 rounded-xl bg-amber-500/10 text-amber-700 dark:text-amber-400 text-xs mb-3">
+                Se detectaron <strong>{pendingMigration.conflicting.length}</strong> horario(s) locales que chocan
+                en fecha y hora con registros que ya tienes en la nube. Si eliges subirlos, solo se subirán los{' '}
+                <strong>{pendingMigration.nonConflicting.length}</strong> sin choque.
+              </div>
+            )}
+
+            <div className="space-y-2 pt-1">
+              <button
+                disabled={migrating}
+                onClick={() => handleConfirmMigration(true)}
+                className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-medium transition-colors text-left flex items-center justify-between shadow-xs"
+              >
+                <div>
+                  <span className="block font-semibold">
+                    Subir horarios locales a la nube ({pendingMigration.nonConflicting.length} sin choque)
+                  </span>
+                  <span className="text-[10px] text-blue-100">
+                    Se combinarán con tu cuenta y se activará el guardado automático
+                  </span>
+                </div>
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              </button>
+
+              <button
+                disabled={migrating}
+                onClick={() => handleConfirmMigration(false)}
+                className="w-full py-2.5 px-4 rounded-xl border border-[var(--border-color)] hover:bg-[var(--border-color)]/30 text-xs font-medium transition-colors text-left"
+              >
+                <span className="block font-semibold">Empezar solo con la nube</span>
+                <span className="text-[10px] text-[var(--text-muted)]">
+                  Ignora los datos locales de este dispositivo y carga solo los de tu cuenta
+                </span>
               </button>
             </div>
           </div>

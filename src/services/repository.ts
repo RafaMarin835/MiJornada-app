@@ -173,6 +173,11 @@ export class LocalTimeRepository implements ITimeRepository {
       return false;
     }
   }
+  async clearEntriesAndShift(): Promise<void> {
+    localStorage.removeItem(STORAGE_KEYS.ENTRIES);
+    localStorage.removeItem(STORAGE_KEYS.ACTIVE_SHIFT);
+  }
 }
 
-export const repository: ITimeRepository = new LocalTimeRepository();
+export const localRepository = new LocalTimeRepository();
+export const repository: ITimeRepository = localRepository;
